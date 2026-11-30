@@ -12,6 +12,7 @@
  * Needs the user in group gpio (/dev/pio0).
  */
 #include "lcd.h"
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,61 +61,100 @@ static void scope_frame(double t)
 	}
 }
 
+static int usage(const char *prog)
+{
+	fprintf(stderr, "usage: %s [-d DIV] [-I] [-m MADCTL] [bars | COLOR565 | bench | scope [SECONDS]]\n", prog);
+	return 2;
+}
+
+/* a whole number from lo to hi (decimal, or 0x... hex) into *v; 0, or -1 with a message */
+static int number(const char *s, long lo, long hi, long *v, const char *what)
+{
+	char *end;
+	errno = 0;
+	long x = strtol(s, &end, 0);
+	if (errno || end == s || *end || x < lo || x > hi) {
+		fprintf(stderr, "u4703: %s: '%s' isn't a number from %ld to %ld\n", what, s, lo, hi);
+		return -1;
+	}
+	*v = x;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
-	int div = 3, inverted = 1, madctl = 0x28, opt;
+	long div = 3, madctl = 0x28, colour = -1;
+	int inverted = 1, opt;
+	double secs = 10;
 	while ((opt = getopt(argc, argv, "d:Im:")) != -1) {
-		if (opt == 'd') div = atoi(optarg);
+		if (opt == 'd') { if (number(optarg, 1, 65535, &div, "-d") < 0) return 2; }
 		else if (opt == 'I') inverted = 0;
-		else if (opt == 'm') madctl = strtol(optarg, 0, 0);
-		else { fprintf(stderr, "usage: %s [-d DIV] [-I] [-m MADCTL] [bars | COLOR565 | bench | scope [S]]\n", argv[0]); return 2; }
+		else if (opt == 'm') { if (number(optarg, 0, 255, &madctl, "-m") < 0) return 2; }
+		else return usage(argv[0]);
 	}
+	/* the command, checked before the screen is touched */
 	const char *what = optind < argc ? argv[optind] : "bars";
-	if (div < 1 || div > 65535) { fprintf(stderr, "u4703: -d 1 to 65535\n"); return 2; }
+	int extra = argc - optind - 1;
+	if (!strcmp(what, "scope")) {
+		if (extra > 1) return usage(argv[0]);
+		if (extra == 1) {
+			char *end;
+			errno = 0;
+			secs = strtod(argv[optind + 1], &end);
+			if (errno || end == argv[optind + 1] || *end || !isfinite(secs) || secs <= 0) {
+				fprintf(stderr, "u4703: scope: '%s' isn't a number of seconds\n", argv[optind + 1]);
+				return 2;
+			}
+		}
+	} else if (extra > 0) {
+		return usage(argv[0]);
+	} else if (strcmp(what, "bars") && strcmp(what, "bench")) {
+		if (number(what, 0, 0xFFFF, &colour, "COLOR565") < 0) return usage(argv[0]);
+	}
 
 	double t0 = now();
-	if (lcd_open(div, inverted, madctl) < 0) return 1;
-	printf("set up in %.0f ms (PIO divider %d: %.1f MHz bits)\n", (now() - t0) * 1e3, div, 100.0 / div);
+	if (lcd_open((int)div, inverted, (int)madctl) < 0) return 1;
+	printf("set up in %.0f ms (PIO divider %ld: %.1f MHz bits)\n", (now() - t0) * 1e3, div, 100.0 / div);
+	int ok = 1;
 
 	if (!strcmp(what, "bench")) {
 		bars();
 		t0 = now();
-		for (int i = 0; i < 10; i++) {
+		for (int i = 0; i < 10 && ok; i++) {
 			fb[0] = i;  /* every frame different, to be fair */
-			lcd_frame(fb);
+			ok = lcd_frame(fb) >= 0;
 		}
 		lcd_wait();
 		double dt = (now() - t0) / 10;
-		printf("full frame: %.1f ms (%.1f frames a second, %.2f us a pixel)\n", dt * 1e3, 1 / dt,
-		       dt * 1e6 / (LCD_W * LCD_H));
+		if (ok)
+			printf("full frame: %.1f ms (%.1f frames a second, %.2f us a pixel)\n", dt * 1e3, 1 / dt,
+			       dt * 1e6 / (LCD_W * LCD_H));
 	} else if (!strcmp(what, "scope")) {
-		double secs = optind + 1 < argc ? atof(argv[optind + 1]) : 10;
 		scope_frame(0);
-		lcd_frame(fb);
+		ok = lcd_frame(fb) >= 0;
 		lcd_wait();
 		long frames = 0, pixels = 0;
 		t0 = now();
-		while (now() - t0 < secs) {
+		while (ok && now() - t0 < secs) {
 			scope_frame(now() - t0);
 			int k = lcd_update(fb);
-			if (k < 0) return 1;
-			pixels += k, frames++;
+			if (k < 0) ok = 0;
+			else pixels += k, frames++;
 		}
 		lcd_wait();
 		double dt = now() - t0;
-		printf("scope: %ld frames in %.1f s, %.1f a second, %ld pixels a frame on average\n", frames, dt,
-		       frames / dt, frames ? pixels / frames : 0);
+		if (ok)
+			printf("scope: %ld frames in %.1f s, %.1f a second, %ld pixels a frame on average\n", frames, dt,
+			       frames / dt, frames ? pixels / frames : 0);
 	} else {
-		if (!strcmp(what, "bars")) bars();
-		else {
-			uint16_t c = strtoul(what, 0, 0);
-			for (int i = 0; i < LCD_W * LCD_H; i++) fb[i] = c;
-		}
+		if (colour < 0) bars();
+		else
+			for (int i = 0; i < LCD_W * LCD_H; i++) fb[i] = (uint16_t)colour;
 		t0 = now();
-		lcd_frame(fb);
+		ok = lcd_frame(fb) >= 0;
 		lcd_wait();
-		printf("drew %s: %.0f ms\n", what, (now() - t0) * 1e3);
+		if (ok) printf("drew %s: %.0f ms\n", what, (now() - t0) * 1e3);
 	}
 	lcd_close();
-	return 0;
+	return ok ? 0 : 1;
 }

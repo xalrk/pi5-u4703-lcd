@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -47,11 +48,13 @@
 #define BAND 8
 
 static int fd = -1, sm = -1;
+static int running;     /* the state machine is enabled */
+static int failed;      /* a transfer failed since the flag was last cleared (panel_init) */
 static uint32_t *buf;   /* words for one transfer */
 static size_t cap;      /* its size in words */
 static size_t n;        /* words in it */
 static uint16_t shadow[LCD_W * LCD_H];
-static int have_shadow;
+static int have_shadow; /* shadow holds what the panel shows */
 
 static int fail(const char *what)
 {
@@ -77,7 +80,15 @@ static int flush(void)
 	struct rp1_pio_sm_xfer_data32_args x = { .sm = sm, .dir = RP1_PIO_DIR_TO_SM,
 	                                         .data_bytes = n * 4, .data = buf };
 	n = 0;
-	return io(PIO_IOC_SM_XFER_DATA32, &x, "DMA transfer");
+	/* a signal can interrupt the transfer: the kernel then leaves its progress in x, and the same call resumes */
+	int r;
+	while ((r = ioctl(fd, PIO_IOC_SM_XFER_DATA32, &x)) < 0 && errno == EINTR)
+		;
+	if (r < 0) {
+		failed = 1;
+		return fail("DMA transfer");
+	}
+	return 0;
 }
 
 static int put(uint8_t ctl, uint16_t v)
@@ -89,14 +100,26 @@ static int put(uint8_t ctl, uint16_t v)
 static int cmd(uint8_t c) { return put(CTL_CMD, c); }
 static int dat(uint16_t d) { return put(CTL_DATA, d); }
 
+static int not_open(void)
+{
+	errno = EBADF;
+	return fail("the screen isn't open (lcd_open)");
+}
+
 void lcd_wait(void)
 {
+	if (!running) return;
 	flush();
 	/* the DMA may still hold a buffer or two after the transfer's ioctl returns: wait for the FIFO to stay
 	 * empty, then for the last word to go out (54 cycles, well under a microsecond) */
 	struct rp1_pio_sm_fifo_state_args f = { .sm = sm, .tx = 1 };
 	for (int quiet = 0; quiet < 3;) {
-		if (ioctl(fd, PIO_IOC_SM_FIFO_STATE, &f) < 0) { fail("FIFO state"); return; }
+		if (ioctl(fd, PIO_IOC_SM_FIFO_STATE, &f) < 0) {
+			if (errno == EINTR) continue;
+			failed = 1;
+			fail("FIFO state");
+			return;
+		}
 		quiet = f.empty ? quiet + 1 : 0;
 		struct timespec t = { 0, 200000 };
 		nanosleep(&t, 0);
@@ -113,8 +136,9 @@ static void cmdv(uint8_t c, int k, const uint8_t *p)
 
 /* The ILI9488's setup: the chip's common vendor sequence (gamma curves, frame rate, power, VCOM), the same
  * values as in other ILI9488 drivers (TFT_eSPI's, for one). */
-static void panel_init(int inverted, int madctl)
+static int panel_init(int inverted, int madctl)
 {
+	failed = 0;
 	cmd(0x01); PAUSE(120);                          /* software reset */
 	CMD(0xE0, 0x00, 0x03, 0x09, 0x08, 0x16, 0x0A, 0x3F, 0x78, 0x4C, 0x09, 0x0A, 0x08, 0x16, 0x1A, 0x0F);
 	CMD(0xE1, 0x00, 0x16, 0x19, 0x03, 0x0F, 0x05, 0x32, 0x45, 0x46, 0x04, 0x0E, 0x0D, 0x35, 0x37, 0x0F);
@@ -141,31 +165,45 @@ static void panel_init(int inverted, int madctl)
 	}
 	PAUSE(250);
 	cmd(0x29); PAUSE(20);                           /* display on */
+	return failed ? -1 : 0;
 }
 
-static void window(int x0, int y0, int x1, int y1)
+static int window(int x0, int y0, int x1, int y1)
 {
+	failed = 0;
 	cmd(0x2B); dat(y0 >> 8); dat(y0 & 0xff); dat(y1 >> 8); dat(y1 & 0xff);
 	cmd(0x2A); dat(x0 >> 8); dat(x0 & 0xff); dat(x1 >> 8); dat(x1 & 0xff);
 	cmd(0x2C);
+	return failed ? -1 : 0;
 }
 
 int lcd_rect(const uint16_t *fb, int x0, int y0, int x1, int y1)
 {
-	window(x0, y0, x1, y1);
+	if (!running) return not_open();
+	if (!fb || x0 < 0 || y0 < 0 || x0 > x1 || y0 > y1 || x1 >= LCD_W || y1 >= LCD_H) {
+		errno = EINVAL;
+		return fail("lcd_rect: no frame, or a rectangle not inside the screen");
+	}
+	if (window(x0, y0, x1, y1) < 0) goto bad;
 	for (int y = y0; y <= y1; y++) {
 		const uint16_t *row = fb + y * LCD_W;
 		for (int x = x0; x <= x1; x++) {
 			buf[n++] = (uint32_t)CTL_DATA << 24 | (uint32_t)row[x] << 8;
-			if (n == cap && flush() < 0) return -1;
+			if (n == cap && flush() < 0) goto bad;
 		}
-		if (have_shadow) memcpy(shadow + y * LCD_W + x0, row + x0, (x1 - x0 + 1) * 2);
+		if (have_shadow) memcpy(shadow + y * LCD_W + x0, row + x0, (size_t)(x1 - x0 + 1) * 2);
 	}
-	return flush();
+	if (flush() < 0) goto bad;
+	return 0;
+bad:
+	/* the panel may now hold part of this rectangle: the next lcd_update sends the whole frame */
+	have_shadow = 0;
+	return -1;
 }
 
 int lcd_frame(const uint16_t *fb)
 {
+	if (!running) return not_open();
 	if (lcd_rect(fb, 0, 0, LCD_W - 1, LCD_H - 1) < 0) return -1;
 	memcpy(shadow, fb, sizeof shadow);
 	have_shadow = 1;
@@ -174,6 +212,11 @@ int lcd_frame(const uint16_t *fb)
 
 int lcd_update(const uint16_t *fb)
 {
+	if (!running) return not_open();
+	if (!fb) {
+		errno = EINVAL;
+		return fail("lcd_update: no frame");
+	}
 	if (!have_shadow) return lcd_frame(fb);
 	/* tiles of TILE columns by BAND rows; in each band, runs of changed tiles are sent as one rectangle,
 	 * bridging gaps of up to GAP clean tiles (a rectangle's window costs 11 words, a tile 64) */
@@ -203,15 +246,33 @@ static uint16_t ins_pins(int v, int delay) { return 0xF000 | delay << 8 | v; }  
 
 int lcd_open(int div, int inverted, int madctl)
 {
+	if (fd >= 0) {
+		errno = EBUSY;
+		return fail("lcd_open: already open");
+	}
+	if (div < 1 || div > 65535 || madctl < 0 || madctl > 255) {
+		errno = EINVAL;
+		return fail("lcd_open: div must be 1-65535 and madctl 0-255");
+	}
 	fd = open("/dev/pio0", O_RDWR | O_CLOEXEC);
 	if (fd < 0) return fail("/dev/pio0");
+	/* one user of the screen at a time: a second program loading the same PIO program would get it shared,
+	 * and two state machines would fight over the pins. Only this driver takes the lock. */
+	if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+		if (errno == EWOULDBLOCK) errno = EBUSY;
+		fail("the screen is in use by another program");
+		goto bad;
+	}
 
 	/* a state machine, and the program at address 0 (so its jmp needs no relocating) */
 	for (int i = 0; i < RP1_PIO_SM_COUNT && sm < 0; i++) {
 		struct rp1_pio_sm_claim_args c = { .mask = 1u << i };
 		if (ioctl(fd, PIO_IOC_SM_CLAIM, &c) >= 0) sm = i;
 	}
-	if (sm < 0) return fail("no free PIO state machine");
+	if (sm < 0) {
+		fail("no free PIO state machine");
+		goto bad;
+	}
 	struct rp1_pio_add_program_args p = { .num_instrs = 8, .origin = 0, .instrs = {
 		0x90A0,                        /* pull block        side 1 */
 		ins_pins(0b10, 0),             /* set pins, 0b10    side 1 */
@@ -223,8 +284,15 @@ int lcd_open(int div, int inverted, int madctl)
 		ins_pins(0b11, 0),             /* set pins, 0b11    side 1 */
 	} };
 	int at = ioctl(fd, PIO_IOC_ADD_PROGRAM, &p);
-	if (at < 0) return fail("loading the PIO program at 0 (is another one there?)");
-	if (at != 0) { errno = EBUSY; return fail("the PIO program didn't land at 0"); }
+	if (at < 0) {
+		fail("loading the PIO program at 0 (is another one there?)");
+		goto bad;
+	}
+	if (at != 0) {
+		errno = EBUSY;
+		fail("the PIO program didn't land at 0");
+		goto bad;
+	}
 
 	static const int pins[] = { P_LATCH, P_LATCH + 1, P_DATA, P_CLK };
 	for (int i = 0; i < 4; i++) {
@@ -232,13 +300,13 @@ int lcd_open(int div, int inverted, int madctl)
 		struct rp1_gpio_set_function_args f = { .gpio = pins[i], .fn = RP1_GPIO_FUNC_PIO };
 		/* init alone leaves the pin on RIO (function a6): it's the function that hands it to the PIO */
 		if (io(PIO_IOC_GPIO_INIT, &g, "GPIO init") < 0 || io(PIO_IOC_GPIO_SET_FUNCTION, &f, "GPIO to PIO") < 0)
-			return -1;
+			goto bad;
 	}
 	uint32_t mask = 1u << P_LATCH | 1u << (P_LATCH + 1) | 1u << P_DATA | 1u << P_CLK;
 	struct rp1_pio_sm_set_pins_args sp = { .sm = sm, .values = mask & ~(1u << P_DATA), .mask = mask };
 	struct rp1_pio_sm_set_pindirs_args sd = { .sm = sm, .dirs = mask, .mask = mask };
 	if (io(PIO_IOC_SM_SET_PINS, &sp, "pin levels") < 0 || io(PIO_IOC_SM_SET_PINDIRS, &sd, "pin directions") < 0)
-		return -1;
+		goto bad;
 
 	struct rp1_pio_sm_init_args in = { .sm = sm, .initial_pc = 0, .config = {
 		.clkdiv = (uint32_t)div << 16,
@@ -247,32 +315,47 @@ int lcd_open(int div, int inverted, int madctl)
 		.pinctrl = 1u << 29 | 2u << 26 | 1u << 20          /* side-set 1 pin, set 2, out 1 */
 		         | P_CLK << 10 | P_LATCH << 5 | P_DATA,
 	} };
-	if (io(PIO_IOC_SM_INIT, &in, "state machine setup") < 0) return -1;
+	if (io(PIO_IOC_SM_INIT, &in, "state machine setup") < 0) goto bad;
 
-	cap = 16384;  /* 64 KB a DMA buffer */
+	enum { CAP = 16384 };  /* words: 64 KB a DMA buffer */
 	struct rp1_pio_sm_config_xfer32_args cx = { .sm = sm, .dir = RP1_PIO_DIR_TO_SM,
-	                                            .buf_size = cap * 4, .buf_count = 4 };
-	if (io(PIO_IOC_SM_CONFIG_XFER32, &cx, "DMA setup") < 0) return -1;
-	buf = malloc(cap * 4);
-	if (!buf) return fail("memory");
+	                                            .buf_size = CAP * 4, .buf_count = 4 };
+	if (io(PIO_IOC_SM_CONFIG_XFER32, &cx, "DMA setup") < 0) goto bad;
+	buf = malloc(CAP * 4);
+	if (!buf) {
+		fail("memory");
+		goto bad;
+	}
+	cap = CAP;
+	n = 0;
 
 	struct rp1_pio_sm_set_enabled_args en = { .mask = 1u << sm, .enable = 1 };
-	if (io(PIO_IOC_SM_SET_ENABLED, &en, "starting the state machine") < 0) return -1;
+	if (io(PIO_IOC_SM_SET_ENABLED, &en, "starting the state machine") < 0) goto bad;
+	running = 1;
 
-	panel_init(inverted, madctl);
+	if (panel_init(inverted, madctl) < 0) {
+		fail("setting up the panel");
+		goto bad;
+	}
 	return 0;
+bad:
+	/* undo what was done: closing the file frees the state machine, the program and the DMA */
+	lcd_close();
+	return -1;
 }
 
 void lcd_close(void)
 {
 	if (fd < 0) return;
-	if (sm >= 0) {
+	if (running) {
 		lcd_wait();
 		struct rp1_pio_sm_set_enabled_args en = { .mask = 1u << sm, .enable = 0 };
 		ioctl(fd, PIO_IOC_SM_SET_ENABLED, &en);
 	}
-	close(fd);  /* the driver frees the state machine, its program and the DMA with the file */
+	close(fd);  /* the driver frees the state machine, its program and the DMA with the file (and the lock) */
 	fd = -1, sm = -1;
+	running = 0;
 	free(buf), buf = 0;
+	cap = 0, n = 0;
 	have_shadow = 0;
 }

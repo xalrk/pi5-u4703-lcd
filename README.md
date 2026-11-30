@@ -41,6 +41,7 @@ Touch (the board's XPT2046) isn't read.
 - No screen overlay in `/boot/firmware/config.txt`. SPI doesn't need to be on: the PIO takes the four pins over even
   if `dtparam=spi=on`, and once it has had them, SPI0 can't drive them again until a reboot.
 - The PIO's instruction memory free at address 0: `lcd_open` fails if another program using `/dev/pio0` holds it.
+  Only one program can drive the screen at a time: while one has it open, `lcd_open` in another fails with `EBUSY`.
 
 Plug the board straight onto the header, or connect it with a 40-pin ribbon, pin 1 to pin 1. If the picture glitches
 over a long ribbon, try a slower bit clock (`-d 4`).
@@ -83,17 +84,23 @@ int main(void)
 Build it with `lcd.c` (`gcc -O2 -o app app.c lcd.c`). `lcd.h` works from C++ too.
 
 - `lcd_open(div, inverted, madctl)` claims a state machine, loads the program, hands the pins to the PIO, sets up DMA
-  and initialises the panel. Returns 0, or -1 with a message on stderr.
-- `lcd_frame(fb)` sends the whole frame and keeps a copy of it.
+  and initialises the panel. `div` is 1-65535 and `madctl` 0-255. Returns 0. It fails with `EBUSY` if the screen is
+  already open, in this program or another; a failure partway through undoes what was done.
+- `lcd_frame(fb)` sends the whole frame and keeps a copy of it. Returns the number of pixels sent.
 - `lcd_update(fb)` compares `fb` with that copy in tiles of 16 x 8 pixels and sends only the tiles that changed (in
-  each band of 8 rows, a run of changed tiles goes as one rectangle). It returns the number of pixels sent, or -1. The
-  first call sends everything.
-- `lcd_rect(fb, x0, y0, x1, y1)` sends one rectangle of `fb` (corners inclusive).
+  each band of 8 rows, a run of changed tiles goes as one rectangle). It returns the number of pixels sent. The
+  first call, and the first after a failed send, sends everything.
+- `lcd_rect(fb, x0, y0, x1, y1)` sends one rectangle of `fb` (corners inclusive). The rectangle must lie on the
+  screen (`0 <= x0 <= x1 < LCD_W`, `0 <= y0 <= y1 < LCD_H`); otherwise nothing is sent and it fails with `EINVAL`.
+  Returns 0.
 - `lcd_wait()` waits until everything sent has left the PIO. The send functions return once their data is handed to
   the DMA.
-- `lcd_close()` stops the state machine and frees it, its program and the DMA.
+- `lcd_close()` stops the state machine and frees it, its program and the DMA. It is safe to call when the screen
+  isn't open, and `lcd_open` can be called again after it.
 
-The driver keeps its state in globals: one screen, used from one thread.
+A function that fails returns -1, sets `errno` and prints the reason on stderr. Calling the send functions while the
+screen isn't open fails with `EBADF`. A transfer interrupted by a signal resumes where it stopped. The driver keeps
+its state in globals: one screen, used from one thread.
 
 ## Speed
 
