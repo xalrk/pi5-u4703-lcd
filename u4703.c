@@ -3,8 +3,9 @@
  *
  *   make   (or: gcc -O2 -Wall -o u4703 u4703.c lcd.c -lm)
  *   ./u4703 [-d DIV] [-I] [-m MADCTL] [bars | COLOR565 | bench | scope [SECONDS]]
- *     -d  the PIO's clock divider from 200 MHz (default 3: 33 MHz bits; 2 and 4 drew right too)
- *     -I  the other panel version (no inversion; ours needs it on)   -m  MADCTL (default 0x28, landscape)
+ *     -d  the PIO's clock divider from 200 MHz, 1-255 (default 3: 33 MHz bits; 2 and 4 drew right too)
+ *     -I  the other panel version (no inversion; ours needs it on)
+ *     -m  MADCTL, with bit 5 set (default 0x28, landscape)
  *   bars   colour bars with a magenta corner top left (the default)
  *   bench  ten full frames, timed
  *   scope  a moving waveform for SECONDS (default 10), sending only what changed
@@ -71,8 +72,9 @@ static int usage(const char *prog)
 static int number(const char *s, long lo, long hi, long *v, const char *what)
 {
 	char *end;
+	int hex = s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
 	errno = 0;
-	long x = strtol(s, &end, 0);
+	long x = strtol(hex ? s + 2 : s, &end, hex ? 16 : 10);
 	if (errno || end == s || *end || x < lo || x > hi) {
 		fprintf(stderr, "u4703: %s: '%s' isn't a number from %ld to %ld\n", what, s, lo, hi);
 		return -1;
@@ -87,9 +89,15 @@ int main(int argc, char **argv)
 	int inverted = 1, opt;
 	double secs = 10;
 	while ((opt = getopt(argc, argv, "d:Im:")) != -1) {
-		if (opt == 'd') { if (number(optarg, 1, 65535, &div, "-d") < 0) return 2; }
+		if (opt == 'd') { if (number(optarg, 1, 255, &div, "-d") < 0) return 2; }
 		else if (opt == 'I') inverted = 0;
-		else if (opt == 'm') { if (number(optarg, 0, 255, &madctl, "-m") < 0) return 2; }
+		else if (opt == 'm') {
+			if (number(optarg, 0, 255, &madctl, "-m") < 0) return 2;
+			if (!(madctl & 0x20)) {
+				fprintf(stderr, "u4703: -m: bit 5 (0x20) must be set, or the picture isn't 480 x 320\n");
+				return 2;
+			}
+		}
 		else return usage(argv[0]);
 	}
 	/* the command, checked before the screen is touched */

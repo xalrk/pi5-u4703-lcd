@@ -48,6 +48,8 @@
 #define BAND 8
 
 static int fd = -1, sm = -1;
+static pid_t owner;     /* the process that opened it (a forked child must not drive it) */
+static int div_;        /* the PIO clock divider */
 static int running;     /* the state machine is enabled */
 static int failed;      /* a transfer failed since the flag was last cleared (panel_init) */
 static uint32_t *buf;   /* words for one transfer */
@@ -67,10 +69,19 @@ static int io(unsigned long req, void *arg, const char *what)
 	return ioctl(fd, req, arg) < 0 ? fail(what) : 0;
 }
 
+/* sleeps t ms, all of it: a signal doesn't cut it short (the panel needs its delays) */
 static void ms(int t)
 {
 	struct timespec ts = { t / 1000, (t % 1000) * 1000000L };
-	nanosleep(&ts, 0);
+	while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+		;
+}
+
+static double now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
 }
 
 /* the queue: words gathered in buf, sent by DMA when it fills or on flush */
@@ -91,39 +102,52 @@ static int flush(void)
 	return 0;
 }
 
-static int put(uint8_t ctl, uint16_t v)
+/* a word into the queue (a failed send is recorded in failed) */
+static void put(uint8_t ctl, uint16_t v)
 {
 	buf[n++] = (uint32_t)ctl << 24 | (uint32_t)v << 8;
-	return n == cap ? flush() : 0;
+	if (n == cap) flush();
 }
 
-static int cmd(uint8_t c) { return put(CTL_CMD, c); }
-static int dat(uint16_t d) { return put(CTL_DATA, d); }
+static void cmd(uint8_t c) { put(CTL_CMD, c); }
+static void dat(uint16_t d) { put(CTL_DATA, d); }
 
-static int not_open(void)
+/* the screen is open, by this process */
+static int usable(void)
 {
+	if (running && getpid() == owner) return 1;
 	errno = EBADF;
-	return fail("the screen isn't open (lcd_open)");
+	fail("the screen isn't open (lcd_open) in this process");
+	return 0;
 }
 
-void lcd_wait(void)
+int lcd_wait(void)
 {
-	if (!running) return;
-	flush();
-	/* the DMA may still hold a buffer or two after the transfer's ioctl returns: wait for the FIFO to stay
-	 * empty, then for the last word to go out (54 cycles, well under a microsecond) */
+	if (!running || getpid() != owner) return 0;
+	if (flush() < 0) return -1;
+	/* The DMA may still hold its buffers after the transfer's ioctl returns: wait for the FIFO to stay empty for
+	 * three polls (600 us), which is also longer than the last word takes to go out (56 PIO cycles: at most 71 us,
+	 * at divider 255). If the queue doesn't drain in the time it should take (four DMA buffers and the FIFO at
+	 * this divider, and a margin), the state machine has stopped: give up. */
+	double limit = now() + (4.0 * cap + 8) * 56 * div_ / 200e6 + 0.5;
 	struct rp1_pio_sm_fifo_state_args f = { .sm = sm, .tx = 1 };
 	for (int quiet = 0; quiet < 3;) {
 		if (ioctl(fd, PIO_IOC_SM_FIFO_STATE, &f) < 0) {
 			if (errno == EINTR) continue;
 			failed = 1;
-			fail("FIFO state");
-			return;
+			return fail("FIFO state");
 		}
 		quiet = f.empty ? quiet + 1 : 0;
+		if (!f.empty && now() > limit) {
+			failed = 1;
+			errno = ETIMEDOUT;
+			return fail("the PIO stopped taking data");
+		}
 		struct timespec t = { 0, 200000 };
-		nanosleep(&t, 0);
+		while (nanosleep(&t, &t) < 0 && errno == EINTR)
+			;
 	}
+	return 0;
 }
 
 static void cmdv(uint8_t c, int k, const uint8_t *p)
@@ -168,23 +192,22 @@ static int panel_init(int inverted, int madctl)
 	return failed ? -1 : 0;
 }
 
-static int window(int x0, int y0, int x1, int y1)
+/* (11 words: they only queue, lcd_rect's first flush sends them) */
+static void window(int x0, int y0, int x1, int y1)
 {
-	failed = 0;
 	cmd(0x2B); dat(y0 >> 8); dat(y0 & 0xff); dat(y1 >> 8); dat(y1 & 0xff);
 	cmd(0x2A); dat(x0 >> 8); dat(x0 & 0xff); dat(x1 >> 8); dat(x1 & 0xff);
 	cmd(0x2C);
-	return failed ? -1 : 0;
 }
 
 int lcd_rect(const uint16_t *fb, int x0, int y0, int x1, int y1)
 {
-	if (!running) return not_open();
+	if (!usable()) return -1;
 	if (!fb || x0 < 0 || y0 < 0 || x0 > x1 || y0 > y1 || x1 >= LCD_W || y1 >= LCD_H) {
 		errno = EINVAL;
 		return fail("lcd_rect: no frame, or a rectangle not inside the screen");
 	}
-	if (window(x0, y0, x1, y1) < 0) goto bad;
+	window(x0, y0, x1, y1);
 	for (int y = y0; y <= y1; y++) {
 		const uint16_t *row = fb + y * LCD_W;
 		for (int x = x0; x <= x1; x++) {
@@ -203,7 +226,7 @@ bad:
 
 int lcd_frame(const uint16_t *fb)
 {
-	if (!running) return not_open();
+	have_shadow = 0;   /* (lcd_rect needn't copy the rows: the whole frame is copied below) */
 	if (lcd_rect(fb, 0, 0, LCD_W - 1, LCD_H - 1) < 0) return -1;
 	memcpy(shadow, fb, sizeof shadow);
 	have_shadow = 1;
@@ -212,7 +235,7 @@ int lcd_frame(const uint16_t *fb)
 
 int lcd_update(const uint16_t *fb)
 {
-	if (!running) return not_open();
+	if (!usable()) return -1;
 	if (!fb) {
 		errno = EINVAL;
 		return fail("lcd_update: no frame");
@@ -250,19 +273,25 @@ int lcd_open(int div, int inverted, int madctl)
 		errno = EBUSY;
 		return fail("lcd_open: already open");
 	}
-	if (div < 1 || div > 65535 || madctl < 0 || madctl > 255) {
+	/* madctl must keep bit 5 (MV, rows and columns exchanged): the windows are laid out for 480 x 320 */
+	if (div < 1 || div > 255 || madctl < 0 || madctl > 255 || !(madctl & 0x20)) {
 		errno = EINVAL;
-		return fail("lcd_open: div must be 1-65535 and madctl 0-255");
+		return fail("lcd_open: div must be 1-255, and madctl 0-255 with bit 5 (0x20) set");
 	}
 	fd = open("/dev/pio0", O_RDWR | O_CLOEXEC);
 	if (fd < 0) return fail("/dev/pio0");
 	/* one user of the screen at a time: a second program loading the same PIO program would get it shared,
 	 * and two state machines would fight over the pins. Only this driver takes the lock. */
 	if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-		if (errno == EWOULDBLOCK) errno = EBUSY;
-		fail("the screen is in use by another program");
+		if (errno == EWOULDBLOCK) {
+			errno = EBUSY;
+			fail("the screen is in use by another program");
+		} else
+			fail("locking /dev/pio0");
 		goto bad;
 	}
+	owner = getpid();
+	div_ = div;
 
 	/* a state machine, and the program at address 0 (so its jmp needs no relocating) */
 	for (int i = 0; i < RP1_PIO_SM_COUNT && sm < 0; i++) {
@@ -338,21 +367,24 @@ int lcd_open(int div, int inverted, int madctl)
 		goto bad;
 	}
 	return 0;
-bad:
-	/* undo what was done: closing the file frees the state machine, the program and the DMA */
+bad: {
+	/* undo what was done: closing the file frees the state machine, the program and the DMA (the pins stay on
+	 * the PIO); errno still says why it failed */
+	int e = errno;
 	lcd_close();
+	errno = e;
 	return -1;
+}
 }
 
 void lcd_close(void)
 {
 	if (fd < 0) return;
-	if (running) {
-		lcd_wait();
-		struct rp1_pio_sm_set_enabled_args en = { .mask = 1u << sm, .enable = 0 };
-		ioctl(fd, PIO_IOC_SM_SET_ENABLED, &en);
-	}
-	close(fd);  /* the driver frees the state machine, its program and the DMA with the file (and the lock) */
+	lcd_wait();   /* (in a forked child, nothing: the screen is the parent's) */
+	/* Closing the file stops and frees the state machine, its program and the DMA, and drops the lock, once no
+	 * process has it open any more: a forked child closing its copy doesn't stop the parent's screen. The four
+	 * pins stay on the PIO, at their idle levels. */
+	close(fd);
 	fd = -1, sm = -1;
 	running = 0;
 	free(buf), buf = 0;

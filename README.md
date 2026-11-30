@@ -56,10 +56,12 @@ make
 ./u4703 scope 10     # a moving waveform for 10 s, sending only what changed
 ```
 
-Options: `-d DIV` sets the PIO clock divider from RP1's 200 MHz, with a bit taking 2 cycles (default 3: 33 MHz bits;
-2 and 4 also work). `-I` turns display inversion off, for a panel whose colours come out inverted with the default.
-`-m MADCTL` sets the ILI9488's memory access control (default `0x28`: landscape, the right way up; other values
-rotate or mirror the picture).
+Options: `-d DIV` sets the PIO clock divider from RP1's 200 MHz, 1 to 255, with a bit taking 2 cycles (default 3:
+33 MHz bits; 2 and 4 also work). `-I` turns display inversion off, for a panel whose colours come out inverted with
+the default. `-m MADCTL` sets the ILI9488's memory access control (default `0x28`: landscape, the right way up). The
+value must keep bit 5 (`0x20`, rows and columns exchanged) set, so the picture stays 480 x 320; per the ILI9488's
+datasheet, bits 7 and 6 then mirror it vertically and horizontally (`0xE8` turns it upside down), and bit 3 chooses
+the colour order.
 
 ## Use it in a program
 
@@ -84,8 +86,9 @@ int main(void)
 Build it with `lcd.c` (`gcc -O2 -o app app.c lcd.c`). `lcd.h` works from C++ too.
 
 - `lcd_open(div, inverted, madctl)` claims a state machine, loads the program, hands the pins to the PIO, sets up DMA
-  and initialises the panel. `div` is 1-65535 and `madctl` 0-255. Returns 0. It fails with `EBUSY` if the screen is
-  already open, in this program or another; a failure partway through undoes what was done.
+  and initialises the panel. `div` is 1-255; `madctl` is 0-255 with bit 5 set. Returns 0. It fails with `EBUSY` if
+  the screen is already open, in this program or another, and with `EINVAL` for a bad argument. A failure partway
+  through frees what was taken.
 - `lcd_frame(fb)` sends the whole frame and keeps a copy of it. Returns the number of pixels sent.
 - `lcd_update(fb)` compares `fb` with that copy in tiles of 16 x 8 pixels and sends only the tiles that changed (in
   each band of 8 rows, a run of changed tiles goes as one rectangle). It returns the number of pixels sent. The
@@ -93,14 +96,20 @@ Build it with `lcd.c` (`gcc -O2 -o app app.c lcd.c`). `lcd.h` works from C++ too
 - `lcd_rect(fb, x0, y0, x1, y1)` sends one rectangle of `fb` (corners inclusive). The rectangle must lie on the
   screen (`0 <= x0 <= x1 < LCD_W`, `0 <= y0 <= y1 < LCD_H`); otherwise nothing is sent and it fails with `EINVAL`.
   Returns 0.
-- `lcd_wait()` waits until everything sent has left the PIO. The send functions return once their data is handed to
-  the DMA.
-- `lcd_close()` stops the state machine and frees it, its program and the DMA. It is safe to call when the screen
-  isn't open, and `lcd_open` can be called again after it.
+- `lcd_wait()` waits until everything sent has left the PIO, and returns 0 (-1 with `ETIMEDOUT` if the PIO stopped
+  taking data). The send functions return once their data is handed to the DMA.
+- `lcd_close()` waits for what was sent, then frees the state machine, its program, the DMA and the lock. It is safe
+  to call when the screen isn't open, and `lcd_open` can be called again after it.
+
+GPIO 7, 8, 10 and 11 stay assigned to the PIO after `lcd_close` (or a failed `lcd_open`), as outputs at their idle
+levels; the kernel doesn't hand them back. Another use of those pins (SPI0, say) works again after a reboot.
 
 A function that fails returns -1, sets `errno` and prints the reason on stderr. Calling the send functions while the
-screen isn't open fails with `EBADF`. A transfer interrupted by a signal resumes where it stopped. The driver keeps
-its state in globals: one screen, used from one thread.
+screen isn't open fails with `EBADF`. Signals are handled: the panel's set-up delays are slept in full, and a
+transfer interrupted by a signal resumes where it stopped (the `rp1-pio` driver's transfers are restartable, as in the
+Raspberry Pi kernel 6.18 this was tested on). The driver keeps its state in globals: one screen, used from one thread
+of the process that opened it. A forked child can't use the screen (`EBADF`), and its `lcd_close` leaves the
+parent's screen running; still, a child should end with `_exit` or `exec` rather than run the parent's clean-up.
 
 ## Speed
 

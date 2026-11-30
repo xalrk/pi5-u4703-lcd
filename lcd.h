@@ -13,15 +13,18 @@ extern "C" {
 #endif
 
 /* Every function that can fail returns -1, sets errno and prints why on stderr. The driver keeps its state in
- * globals: one screen, used from one thread. */
+ * globals: one screen, used from one thread of the process that opened it (a forked child gets EBADF, and its
+ * lcd_close leaves the parent's screen alone; better, it calls _exit or exec). */
 
 /* Opens the PIO, takes GPIO 7, 8, 10 and 11 and sets up the panel. div: the PIO's clock divider from RP1's
- * 200 MHz, 1-65535; a bit takes two of its cycles (div 3: 33 MHz bits, a full frame in 0.13 s; 2 and 4 work too).
- * inverted: this panel's version needs display inversion on (1). madctl, 0-255: 0x28 is landscape, the right way
- * up. 0 on success; -1 with errno EBUSY if it is already open, or if another program has the screen. A failure
- * partway through undoes what was done. */
+ * 200 MHz, 1-255; a bit takes two of its cycles (div 3: 33 MHz bits, a full frame in 0.13 s; 2 and 4 work too).
+ * inverted: this panel's version needs display inversion on (1). madctl: the ILI9488's memory access control,
+ * with bit 5 (0x20) set so the picture stays 480 x 320: 0x28 is landscape, the right way up. 0 on success; -1 with
+ * errno EBUSY if it is already open, or if another program has the screen, EINVAL for a bad argument. A failure
+ * partway through frees what was taken, but the four pins stay on the PIO. */
 int lcd_open(int div, int inverted, int madctl);
-/* Stops and frees everything lcd_open took (safe to call when not open). lcd_open can be called again after it. */
+/* Waits for what was sent, then frees the state machine, its program, the DMA and the lock (the four pins stay on
+ * the PIO, at their idle levels). Safe to call when not open; lcd_open can be called again after it. */
 void lcd_close(void);
 
 /* Sends the rectangle x0..x1, y0..y1 (inclusive) of fb, a whole 480 x 320 frame of RGB565 pixels. The rectangle
@@ -37,8 +40,9 @@ int lcd_update(const uint16_t *fb);
 /* Sends the whole frame (and remembers it for lcd_update). Returns the number of pixels, or -1 on error. */
 int lcd_frame(const uint16_t *fb);
 
-/* Waits until everything sent so far is out of the PIO. */
-void lcd_wait(void);
+/* Waits until everything sent so far is out of the PIO. 0, or -1 if the PIO stopped taking data (ETIMEDOUT) or
+ * the kernel call failed. */
+int lcd_wait(void);
 
 #ifdef __cplusplus
 }
