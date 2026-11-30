@@ -8,9 +8,20 @@ This project is not affiliated with, endorsed by or supported by UCTRONICS. "UCT
 
 ## Why it's needed
 
-The board plugs onto the 40-pin header like an SPI screen, but it isn't a plain SPI panel: the Pi's SPI lines feed
-three 74HC595 shift registers, which drive an **ILI9488** controller on a 16-bit parallel bus. Raspberry Pi OS has no
-driver for that wiring, so the stock overlays (`piscreen`, `mipi-dbi-spi`) leave the screen lit but black.
+On a Pi 5 with a stock set-up, the screen's backlight comes on and the picture stays black, whatever goes into
+`config.txt`. The board plugs onto the 40-pin header like an SPI screen, but it isn't a plain SPI panel: the Pi's SPI
+lines feed three 74HC595 shift registers, which drive an **ILI9488** controller on a 16-bit parallel bus. Every
+write is a 24-bit word clocked through the registers and then strobed into the panel (see below).
+
+The usual fixes for 3.5" SPI screens assume the controller sits directly on the SPI bus, so none of them reach this
+one. The `piscreen` and `mipi-dbi-spi` overlays leave it lit but black. For the same reason, kernel updates and
+switching the desktop from Wayland to X11 don't help: no driver in Raspberry Pi OS speaks this board's protocol.
+Commenting out `dtoverlay=vc4-kms-v3d` only turns off the Pi 5's HDMI output, as there is no older framebuffer driver
+behind it to fall back on. The vendor's install scripts replace the kernel with a 4.x one for earlier Pis, and don't
+support the Pi 5.
+
+What the board needs is something that speaks its shift-register protocol, and on the Pi 5 the natural place for that
+is the PIO. That's what this driver does.
 
 ## How it works
 
